@@ -93,6 +93,20 @@ protected:
         bool          refreshed{false};
         std::string   new_refresh;
         std::string   session_id;
+
+        // Applied by the base execute() to every answer it sends — the
+        // database's result, a failed statement, a refusal — right before
+        // it goes out. A derived module that runs the base step under
+        // another API shape rewrites status, body and headers here. The
+        // second argument is the text the answer was made from: the one
+        // value of a one-row result (the database's JSON, an error included)
+        // or the error of a failed statement; empty when there is none.
+        // The pair of reply_refused(): that one words the refusals this class
+        // produces itself, this one any answer of the base execute(), the
+        // database's included. Called last, after the cookies are set or
+        // cleared. Called from a result callback, after the module may be
+        // gone: it must not capture the module. Empty — the answer goes as it is.
+        std::function<void(HttpResponse&, std::string_view)> finish;
     };
 
     // ── Main dispatch ───────────────────────────────────────────────────────

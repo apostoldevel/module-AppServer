@@ -177,6 +177,19 @@ static void process_result(HttpResponse& resp,
                   "application/json");
 }
 
+// The text an answer of process_result was made from — see ExecContext::finish.
+static std::string_view result_source(const std::vector<PgResult>& results)
+{
+    if (results.empty())
+        return "no result";
+    const auto& res = results[0];
+    if (!res.ok())
+        return res.error_message() ? res.error_message() : "unknown error";
+    if (res.rows() == 1 && res.columns() > 0 && res.value(0, 0))
+        return res.value(0, 0);
+    return {};
+}
+
 /// Clear auth cookies on sign-out (both user and service pairs).
 static void clear_secure(HttpResponse& resp)
 {
@@ -613,6 +626,7 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
         reply_refused(r, {Refusal::Kind::malformed, HttpStatus::bad_request, {},
                           "The request contains a NUL byte.", {}, req.path});
         apply_refresh_cookies(r, ctx);
+        if (ctx.finish) ctx.finish(r, {});
         conn->send_response(r);
         return;
     }
@@ -636,6 +650,7 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
             reply_error(r, HttpStatus::service_unavailable,
                         "The service account is not available.");
             r.set_header("Retry-After", "1");
+            if (ctx.finish) ctx.finish(r, {});
             conn->send_response(r);
             return;
         }
@@ -722,11 +737,13 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
                 clear_secure(r);
             else
                 apply_refresh_cookies(r, ctx);
+            if (ctx.finish) ctx.finish(r, result_source(results));
             conn->send_response(r);
         },
-        [conn](std::string_view error) {
+        [conn, finish = ctx.finish](std::string_view error) {
             HttpResponse r;
             reply_error(r, HttpStatus::internal_server_error, error);
+            if (finish) finish(r, error);
             conn->send_response(r);
         },
         /*quiet=*/true);
