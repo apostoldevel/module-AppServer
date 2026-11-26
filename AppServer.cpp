@@ -11,10 +11,12 @@
 #include "apostol/pg_utils.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <fmt/format.h>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 
 namespace apostol
 {
@@ -34,6 +36,118 @@ static constexpr int kCookieMaxAge      = 60 * 86400; // 60 days
 static bool has_nul(std::string_view s)
 {
     return s.find('\0') != std::string_view::npos;
+}
+
+static constexpr std::string_view kNulByte  = "The request contains a NUL byte.";
+static constexpr std::string_view kNotUtf8  = "The request is not valid UTF-8.";
+static constexpr std::string_view kNotAllowedOrigin =
+    "The request comes from an origin that is not allowed.";
+
+// Well-formed UTF-8 (RFC 3629): no overlong form, no surrogate, nothing past
+// U+10FFFF — the rule the JSON serializer and the database apply. The statement
+// is sent as text, and a value that is not UTF-8 makes the server refuse all of
+// it.
+static bool is_valid_utf8(std::string_view s)
+{
+    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+    const auto* end = p + s.size();
+
+    while (p < end) {
+        const unsigned char c = *p;
+        if (c < 0x80) {
+            ++p;
+            continue;
+        }
+
+        std::size_t len;
+        unsigned char lo = 0x80, hi = 0xBF;   // range of the second byte
+        if (c >= 0xC2 && c <= 0xDF) {
+            len = 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            len = 3;
+            if (c == 0xE0) lo = 0xA0;         // overlong
+            if (c == 0xED) hi = 0x9F;         // surrogates
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            len = 4;
+            if (c == 0xF0) lo = 0x90;         // overlong
+            if (c == 0xF4) hi = 0x8F;         // past U+10FFFF
+        } else {
+            return false;
+        }
+
+        if (static_cast<std::size_t>(end - p) < len)
+            return false;
+        if (p[1] < lo || p[1] > hi)
+            return false;
+        for (std::size_t i = 2; i < len; ++i)
+            if (p[i] < 0x80 || p[i] > 0xBF)
+                return false;
+        p += len;
+    }
+    return true;
+}
+
+namespace
+{
+
+// Walks a JSON text without building it and stops at the first string or key
+// that decodes to one holding a NUL — the escape \u0000, which is valid JSON
+// that jsonb refuses. An escaped backslash followed by "u0000" is not one.
+struct NulStringSax
+{
+    using json = nlohmann::json;
+
+    bool found_nul = false;
+
+    bool check(const std::string& s)
+    {
+        if (s.find('\0') != std::string::npos) {
+            found_nul = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool null() { return true; }
+    bool boolean(bool) { return true; }
+    bool number_integer(json::number_integer_t) { return true; }
+    bool number_unsigned(json::number_unsigned_t) { return true; }
+    bool number_float(json::number_float_t, const json::string_t&) { return true; }
+    bool string(json::string_t& s) { return check(s); }
+    bool binary(json::binary_t&) { return true; }
+    bool start_object(std::size_t) { return true; }
+    bool key(json::string_t& s) { return check(s); }
+    bool end_object() { return true; }
+    bool start_array(std::size_t) { return true; }
+    bool end_array() { return true; }
+    template <class Exception>
+    bool parse_error(std::size_t, const std::string&, const Exception&)
+    {
+        return false;
+    }
+};
+
+} // namespace
+
+// A JSON text whose strings or keys spell an escaped NUL. A text that is not
+// JSON is not this check's to judge: it is passed on as before.
+static bool has_escaped_nul(std::string_view json_text)
+{
+    NulStringSax sax;
+    nlohmann::json::sax_parse(json_text, &sax);
+    return sax.found_nul;
+}
+
+// The origin (scheme://host[:port]) a Referer names; empty when it names none.
+static std::string_view referer_origin(std::string_view referer)
+{
+    const auto scheme = referer.find("://");
+    if (scheme == std::string_view::npos || scheme == 0)
+        return {};
+    const auto end = referer.find_first_of("/?#", scheme + 3);
+    if (end == scheme + 3)
+        return {};
+    return referer.substr(0, end);
 }
 
 // ─── Response shaping parameters ───────────────────────────────────────────
@@ -154,7 +268,7 @@ static void process_result(HttpResponse& resp,
                 // challenge (§3.1: no error code) — the database's 401 to it
                 // means "sign in", not "your token is bad". This is the answer
                 // every unauthenticated call to a protected endpoint gets, and
-                // the go-platform host already gives the bare form (T307).
+                // the go-platform host already gives the bare form.
                 if (status == HttpStatus::unauthorized) {
                     if (no_credentials)
                         resp.set_header("WWW-Authenticate", "Bearer");
@@ -198,17 +312,14 @@ static void clear_secure(HttpResponse& resp)
     resp.set_cookie(kCookieSAT, "", "/", -1, true, "None", true);
     resp.set_cookie(kCookieSRT, "", "/", -1, true, "None", true);
     // Attributes spelled out, not left to the defaults: a __Host- cookie is only
-    // erased by a Set-Cookie carrying Secure and Path=/, and until this was written
-    // the four-argument call cleared a differently-attributed cookie — that is, none.
+    // erased by a Set-Cookie carrying Secure and Path=/.
     resp.set_cookie(kCookieSID, "", "/", -1, true, "Lax", true);
 
-    // Transitional: the bare "SID" this cookie replaced. Nothing reads it any more,
-    // so there is nothing to exploit — but a browser that signed in before the rename
-    // would otherwise keep a live session code for the full 60 days after its owner
-    // pressed "sign out", ready for any path that ever reads the bare name again.
-    // Deletion matches on name and path only, so one line clears it whether it was
-    // set with Secure (AuthServer) or without (this module, before the fix).
-    // Remove after 2027-03: by then no cookie set under the old name is still alive.
+    // Transitional: the bare "SID" this cookie replaced. Nothing reads it any more;
+    // it is cleared on sign-out so that a browser that signed in before the rename
+    // does not keep the old cookie for its full lifetime. Deletion matches on name
+    // and path only, so one line clears it whether it was set with Secure or
+    // without. Can be removed once the old cookie's 60-day lifetime has passed.
     resp.set_cookie("SID", "", "/", -1);
 }
 
@@ -248,7 +359,7 @@ AppServer::AppServer(Application& app)
     load_allowed_origins(providers_);
 }
 
-// ─── guest routes (T289) ────────────────────────────────────────────────────
+// ─── guest routes ───────────────────────────────────────────────────────────
 
 bool AppServer::is_guest_route(std::string_view path) const
 {
@@ -365,20 +476,44 @@ void AppServer::do_delete(const HttpRequest& req, HttpResponse& resp)
 
 // ─── build_payload ──────────────────────────────────────────────────────────
 
-std::string AppServer::build_payload(const HttpRequest& req)
+bool AppServer::build_payload(const HttpRequest& req, std::string& payload,
+                              std::string_view& refused)
 {
+    payload.clear();
     if (req.body.empty())
-        return {};
+        return true;
 
     auto ct = req.content_type();
     std::transform(ct.begin(), ct.end(), ct.begin(),
                    [](unsigned char c) { return std::tolower(c); });
 
-    if (ct.find("application/json") != std::string::npos)
-        return req.body;
+    if (ct.find("application/json") != std::string::npos) {
+        payload = req.body;
+        return true;
+    }
 
-    // Form data or other → convert to JSON
-    return form_to_json(req.body);
+    // Form data or other → convert to JSON. A field decoded from %00 is
+    // refused here rather than re-serialised as the escape \u0000, which
+    // jsonb refuses; one that is not UTF-8 would make the serialization
+    // throw and cost the client its connection. A NUL is checked first, so
+    // it is the answer whenever the form holds one.
+    const auto form = parse_form_body(req.body);
+    bool utf8 = true;
+    for (const auto& [k, v] : form.items()) {
+        const auto& value = v.get_ref<const std::string&>();
+        if (has_nul(k) || has_nul(value)) {
+            refused = kNulByte;
+            return false;
+        }
+        utf8 = utf8 && is_valid_utf8(k) && is_valid_utf8(value);
+    }
+    if (!utf8) {
+        refused = kNotUtf8;
+        return false;
+    }
+
+    payload = form.dump();
+    return true;
 }
 
 // ─── do_fetch ───────────────────────────────────────────────────────────────
@@ -391,7 +526,13 @@ void AppServer::do_fetch(const HttpRequest& req, HttpResponse& resp,
     if (!ResultShaping::parse(req, req.path, shaping, resp))
         return;  // resp already set to 400
 
-    auto payload = build_payload(req);
+    std::string payload;
+    std::string_view refused;
+    if (!build_payload(req, payload, refused)) {
+        reply_refused(resp, {Refusal::Kind::malformed, HttpStatus::bad_request, {},
+                             refused, {}, req.path});
+        return;
+    }
 
     if (payload_transformer_ && !payload.empty()) {
         try {
@@ -410,6 +551,15 @@ void AppServer::do_fetch(const HttpRequest& req, HttpResponse& resp,
 
     int result = check_auth(req, resp, auth, auth_type, refresh_token, is_service);
 
+    // Authorised by a cookie: the bearer branch without an Authorization
+    // header is only reached from the cookie (check_auth, priority 3). The
+    // gate runs before the refresh branch, so a refused request spends no
+    // refresh token.
+    const bool by_cookie = (result == 1 || result == 2)
+        && auth_type == AuthType::bearer && req.header("Authorization").empty();
+    if (by_cookie && !check_origin(req, resp, method))
+        return;
+
     switch (result) {
         case 0:
         case 1: {
@@ -426,6 +576,13 @@ void AppServer::do_fetch(const HttpRequest& req, HttpResponse& resp,
             break;
         }
         case 2:
+            // The refresh token goes into a statement of its own as text; the
+            // access token beside it has verified, so it is ASCII already.
+            if (!is_valid_utf8(refresh_token)) {
+                reply_refused(resp, {Refusal::Kind::malformed, HttpStatus::bad_request, {},
+                                     kNotUtf8, {}, req.path});
+                break;
+            }
             token_refresh_and_fetch(req, resp, auth, refresh_token,
                                     method, payload, is_service, shaping);
             break;
@@ -484,10 +641,9 @@ int AppServer::check_auth(const HttpRequest& req, HttpResponse& resp,
                 // A token that is not a token at all. verify_jwt starts with
                 // jwt::decode, outside its own try, so a value with the wrong number
                 // of segments or broken base64 throws jwt-cpp's exception rather
-                // than one of ours — and with nothing to catch it, it left this
-                // handler, the connection was dropped, and the caller saw 502 from
-                // the proxy. A malformed bearer token is the commonest of the three
-                // cases in RFC 6750 §3.1 and the only one any stranger can produce.
+                // than one of ours; caught here, it is answered 401 instead of
+                // leaving the handler. A malformed bearer token is one of the
+                // three cases of RFC 6750 §3.1.
                 log_.warn("[AppServer] token rejected: {}", e.what());
                 reply_refused(resp, {Refusal::Kind::invalid, HttpStatus::unauthorized, "invalid_token",
                                      "The access token is malformed.", {}, req.path});
@@ -545,7 +701,7 @@ int AppServer::check_auth(const HttpRequest& req, HttpResponse& resp,
             return -1;
         } catch (const std::exception& e) {
             // Same as the header branch: a cookie holding something that is not a
-            // JWT threw past both handlers and dropped the connection.
+            // JWT is answered 401.
             log_.warn("[AppServer] cookie token rejected: {}", e.what());
             reply_refused(resp, {Refusal::Kind::invalid, HttpStatus::unauthorized, "invalid_token",
                                      "The access token is malformed.", {}, req.path});
@@ -556,6 +712,38 @@ int AppServer::check_auth(const HttpRequest& req, HttpResponse& resp,
     // No auth at all
     auth_type = AuthType::none;
     return 0;
+}
+
+// ─── check_origin ───────────────────────────────────────────────────────────
+
+bool AppServer::check_origin(const HttpRequest& req, HttpResponse& resp,
+                             std::string_view method)
+{
+    // A mutation authorised by the access cookie must come from an origin the
+    // providers allow (javascript_origins, as for CORS). A request carrying
+    // neither Origin nor Referer is let through: a browser sends Origin with
+    // a cross-site request of these methods, and native clients and scripts
+    // send neither.
+    // Credentials sent in a header are not checked here.
+    if (method == "GET" || method == "HEAD" || method == "OPTIONS")
+        return true;
+
+    std::string_view origin;
+    const auto origin_header  = req.header("Origin");
+    const auto referer_header = req.header("Referer");
+    if (!origin_header.empty())
+        origin = origin_header;
+    else if (!referer_header.empty())
+        origin = referer_origin(referer_header);
+    else
+        return true;
+
+    if (!origin.empty() && is_origin_allowed(origin))
+        return true;
+
+    reply_refused(resp, {Refusal::Kind::forbidden, HttpStatus::forbidden, {},
+                         kNotAllowedOrigin, {}, req.path});
+    return false;
 }
 
 // ─── apply_refresh_cookies ──────────────────────────────────────────────────
@@ -574,10 +762,8 @@ void AppServer::apply_refresh_cookies(HttpResponse& resp, const ExecContext& ctx
     if (!ctx.new_refresh.empty())
         resp.set_cookie(rt_name, ctx.new_refresh, "/",
                         kCookieMaxAge, true, "None", true);
-    // Same attributes AuthServer minted it with. On the defaults this call
-    // replaced a Secure cookie with one without it on every token refresh,
-    // quietly undoing the barrier a login had put up; under __Host- the
-    // browser would now reject it instead.
+    // Same attributes AuthServer minted it with: a __Host- cookie is only
+    // accepted with Secure and Path=/.
     if (!ctx.session_id.empty() && !ctx.is_service)
         resp.set_cookie(kCookieSID, ctx.session_id, "/", kCookieMaxAge,
                         true, "Lax", true);
@@ -616,15 +802,34 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
     // NUL byte gets this far in two ways: inside an application/json body,
     // which is passed on unparsed, and inside Basic credentials once decoded
     // from base64. The header parser refuses one in the path and the headers.
-    // A form body is re-serialised as JSON and carries the escape \u0000
-    // instead of the byte: that statement arrives whole and is not this check.
+    // A JSON payload may also spell one as the escape \u0000: the statement
+    // arrives whole, but jsonb refuses the value and the client got a 500
+    // carrying the database's message. A form field decoded from %00 is
+    // refused while the payload is built (build_payload).
+    //
+    // The statement is text in UTF-8, and the server refuses all of it when a
+    // value is not: the payload, the credentials, the User-Agent and the path
+    // are checked too, after the NUL checks, so a request holding a NUL always
+    // gets that answer. The path is not percent-decoded and the header parser
+    // refuses a raw byte above 0x7F in it, so its check is defensive; the
+    // client address is validated as an address where it is read.
     // A refreshed context keeps its new cookies: the old refresh token has
     // been spent.
+    const auto agent = get_user_agent(req);
+    std::string_view refused;
     if (has_nul(payload) || has_nul(ctx.auth.username) ||
-        has_nul(ctx.auth.password) || has_nul(ctx.auth.token)) {
+        has_nul(ctx.auth.password) || has_nul(ctx.auth.token) ||
+        has_escaped_nul(payload)) {
+        refused = kNulByte;
+    } else if (!is_valid_utf8(payload) || !is_valid_utf8(ctx.auth.username) ||
+               !is_valid_utf8(ctx.auth.password) || !is_valid_utf8(ctx.auth.token) ||
+               !is_valid_utf8(agent) || !is_valid_utf8(req.path)) {
+        refused = kNotUtf8;
+    }
+    if (!refused.empty()) {
         HttpResponse r;
         reply_refused(r, {Refusal::Kind::malformed, HttpStatus::bad_request, {},
-                          "The request contains a NUL byte.", {}, req.path});
+                          refused, {}, req.path});
         apply_refresh_cookies(r, ctx);
         if (ctx.finish) ctx.finish(r, {});
         conn->send_response(r);
@@ -635,7 +840,7 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
     auto path_q    = pq_quote_literal(req.path);
     auto payload_q = payload.empty() ? std::string("null")
                                      : pq_quote_literal(payload);
-    auto agent_q   = pq_quote_literal(get_user_agent(req));
+    auto agent_q   = pq_quote_literal(agent);
     auto host_q    = pq_quote_literal(get_real_ip(req));
 
     std::string sql;
@@ -643,8 +848,8 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
     if (ctx.auth_type == AuthType::none && is_guest_route(req.path)) {
         // A guest route: no credentials, and none needed from the caller —
         // the module asks on its own behalf, as AuthServer does for
-        // /oauth2/identifier. The browser used to mint that token itself by
-        // client_credentials, which made the service client public (T289).
+        // /oauth2/identifier, so the service client's credentials stay on
+        // the server.
         if (!service_token_.valid()) {
             HttpResponse r;
             reply_error(r, HttpStatus::service_unavailable,
@@ -692,10 +897,9 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
     // unauthorised path, the payload IS the credential: /sign/in, /sign/up and
     // /authenticate all arrive through daemon.unauthorized_fetch with the user's
     // password in clear text (see rest.sql's /sign/in branch). PgPool logs
-    // statement text, and a dedicated postgres.log keeps it at debug — this runs
-    // on every API request, so it would be a continuous credential leak into
-    // that file. AddApiLog strips `password` before writing db.api_log; recording
-    // it here would contradict the platform's own intent.
+    // statement text at debug, and this runs on every API request: credentials
+    // are kept out of that log. AddApiLog strips `password` before writing
+    // db.api_log for the same reason.
     // No `this` in the capture: nothing below needs the module, and a result
     // callback should not have to know how long the module lives.
     pool_.execute(std::move(sql),
@@ -720,18 +924,11 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
             // Sign-out wins over the refresh, and this is the whole of the
             // rule: a request that ends the session never leaves credentials
             // behind, however it got itself authorised on the way in.
-            //
-            // It used to be the other way round. The clearing was skipped when
-            // the request had refreshed its token, and apply_refresh_cookies()
-            // then minted a fresh pair with a sixty-day Max-Age — on the very
-            // answer that had just closed the session in the database. An
-            // access token lives an hour, so a sign-out pressed later than that
-            // took this branch as a matter of course rather than as an edge
-            // case: on a shared terminal — a ship's bridge console is the case
-            // that found this — "log out" left a full, live-looking cookie set
-            // on the machine. The session behind it was dead, so nobody got in
-            // with it; what failed is the promise the button makes, which is
-            // that the credentials are gone from here.
+            // A sign-out that refreshed its token on the way in is cleared too,
+            // rather than given a fresh pair by apply_refresh_cookies(): an
+            // access token lives an hour, so a sign-out later than that takes
+            // the refresh branch as a matter of course, and the button promises
+            // that no credentials are left on the machine.
             const bool signing_out = req_path.find("/sign/out") != std::string::npos;
             if (signing_out)
                 clear_secure(r);
@@ -790,7 +987,7 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
     // connection reaches that handler, not the result one — so a derived
     // module (GatewayAPI: problem+json on /api/v2/*) could not shape it. The
     // error goes through reply_refused() like every other refusal of this
-    // branch; the base gives the same v1 500 as before (GWA.DEV.10).
+    // branch; the base gives the same v1 500 as before.
     resp.set_deferred(true);
     auto conn = std::static_pointer_cast<HttpConnection>(req.connection_ctx);
     auto path = req.path;

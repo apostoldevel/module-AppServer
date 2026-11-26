@@ -44,7 +44,7 @@ public:
     std::string_view name() const override { return "AppServer"; }
     bool enabled() const override { return enabled_; }
     bool check_location(const HttpRequest& req) const override;
-    /// Keeps the module's service token for guest routes (T289); a no-op when
+    /// Keeps the module's service token for guest routes; a no-op when
     /// guest_routes is empty, and in a derived module (GatewayAPI).
     void heartbeat(std::chrono::system_clock::time_point) override;
 
@@ -159,12 +159,14 @@ protected:
         {
             invalid,         // the token could not be verified: signature, audience, issuer, not a token
             expired,         // the token has expired and no refresh is possible here
-            refresh_failed,  // not produced since T307: an unusable refresh answer is
+            refresh_failed,  // no longer produced: an unusable refresh answer is
                              // `internal` (500), this side failing. Kept for
                              // overrides of reply_refused that name it
             database,        // the database refused and its payload (body) says why
             internal,        // this side broke: a failed statement, an unparsable answer
             malformed,       // the client's input cannot be passed on as it is (400)
+            forbidden,       // refused before any statement: a cookie mutation from
+                             // an origin that is not allowed (403)
         };
         Kind             kind;
         HttpStatus       status;
@@ -208,7 +210,16 @@ private:
 
     // ── Payload building ────────────────────────────────────────────────────
 
-    static std::string build_payload(const HttpRequest& req);
+    /// The body as the JSON payload to dispatch (empty for no body). False,
+    /// with @p refused set to the reason, for a form that cannot be passed on:
+    /// a field holding a NUL or not valid UTF-8.
+    static bool build_payload(const HttpRequest& req, std::string& payload,
+                              std::string_view& refused);
+
+    /// False, with the 403 already in @p resp, for a mutation authorised by a
+    /// cookie whose Origin (or, without one, Referer) is not allowed.
+    bool check_origin(const HttpRequest& req, HttpResponse& resp,
+                      std::string_view method);
 
     // ── State ───────────────────────────────────────────────────────────────
 
@@ -219,7 +230,7 @@ private:
     /// module's own service token instead of daemon.unauthorized_fetch: the
     /// sign-in screen's registration and recovery calls, which a browser used
     /// to make with a service token it minted itself by client_credentials
-    /// (T289). A request with credentials is never touched. Default empty.
+    /// instead. A request with credentials is never touched. Default empty.
     std::vector<std::string>  guest_routes_;
     ServiceToken              service_token_;
     // Set by a guest request's result callback when the database refused the
