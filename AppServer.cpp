@@ -87,55 +87,29 @@ static bool is_valid_utf8(std::string_view s)
     return true;
 }
 
-namespace
-{
-
-// Walks a JSON text without building it and stops at the first string or key
-// that decodes to one holding a NUL — the escape \u0000, which is valid JSON
-// that jsonb refuses. An escaped backslash followed by "u0000" is not one.
-struct NulStringSax
-{
-    using json = nlohmann::json;
-
-    bool found_nul = false;
-
-    bool check(const std::string& s)
-    {
-        if (s.find('\0') != std::string::npos) {
-            found_nul = true;
-            return false;
-        }
-        return true;
-    }
-
-    bool null() { return true; }
-    bool boolean(bool) { return true; }
-    bool number_integer(json::number_integer_t) { return true; }
-    bool number_unsigned(json::number_unsigned_t) { return true; }
-    bool number_float(json::number_float_t, const json::string_t&) { return true; }
-    bool string(json::string_t& s) { return check(s); }
-    bool binary(json::binary_t&) { return true; }
-    bool start_object(std::size_t) { return true; }
-    bool key(json::string_t& s) { return check(s); }
-    bool end_object() { return true; }
-    bool start_array(std::size_t) { return true; }
-    bool end_array() { return true; }
-    template <class Exception>
-    bool parse_error(std::size_t, const std::string&, const Exception&)
-    {
-        return false;
-    }
-};
-
-} // namespace
-
-// A JSON text whose strings or keys spell an escaped NUL. A text that is not
-// JSON is not this check's to judge: it is passed on as before.
+// A JSON text that spells an escaped NUL — \u0000, which is valid JSON that
+// jsonb refuses. The text is scanned escape by escape, without parsing it, so
+// a part the scan does not understand (a number past the range of a double, a
+// lone surrogate) cannot hide a later escape the database still decodes. An
+// escaped backslash followed by "u0000" is not one. In a JSON text a backslash
+// only stands inside a string, so pairing them from the start of the text
+// pairs them as the strings do.
 static bool has_escaped_nul(std::string_view json_text)
 {
-    NulStringSax sax;
-    nlohmann::json::sax_parse(json_text, &sax);
-    return sax.found_nul;
+    const std::size_t n = json_text.size();
+    for (std::size_t i = json_text.find('\\'); i != std::string_view::npos && i < n;
+         i = json_text.find('\\', i)) {
+        if (i + 1 >= n)
+            return false;
+        if (json_text[i + 1] == 'u') {
+            if (json_text.substr(i + 2, 4) == "0000")
+                return true;
+            i += 2;   // the hex digits hold no backslash
+        } else {
+            i += 2;   // \\, \", \/, \b, \f, \n, \r, \t
+        }
+    }
+    return false;
 }
 
 // The origin (scheme://host[:port]) a Referer names; empty when it names none.
