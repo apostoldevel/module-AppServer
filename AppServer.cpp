@@ -694,7 +694,8 @@ bool AppServer::check_origin(const HttpRequest& req, HttpResponse& resp,
                              std::string_view method)
 {
     // A mutation authorised by the access cookie must come from an origin the
-    // providers allow (javascript_origins, as for CORS). A request carrying
+    // providers allow to act with credentials (javascript_origins of a client
+    // whose allow_credentials is not false, as for CORS). A request carrying
     // neither Origin nor Referer is let through: a browser sends Origin with
     // a cross-site request of these methods, and native clients and scripts
     // send neither.
@@ -712,7 +713,7 @@ bool AppServer::check_origin(const HttpRequest& req, HttpResponse& resp,
     else
         return true;
 
-    if (!origin.empty() && is_origin_allowed(origin))
+    if (!origin.empty() && is_origin_credentialed(origin))
         return true;
 
     reply_refused(resp, {Refusal::Kind::forbidden, HttpStatus::forbidden, {},
