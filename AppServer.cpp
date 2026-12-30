@@ -171,6 +171,18 @@ struct ResultShaping
     }
 };
 
+static constexpr std::string_view kUnavailable = "Service temporarily unavailable.";
+
+static void reply_query_failure(HttpResponse& resp, std::string_view error)
+{
+    if (PgPool::queue_rejected(error)) {
+        resp.set_header("Retry-After", "1");
+        reply_error(resp, HttpStatus::service_unavailable, kUnavailable);
+        return;
+    }
+    reply_error(resp, HttpStatus::internal_server_error, error);
+}
+
 // ─── Result processing (file-local) ────────────────────────────────────────
 //
 // Shared by all fetch variants. Handles:
@@ -190,7 +202,7 @@ static void process_result(HttpResponse& resp,
             ? "no result"
             : (results[0].error_message()
                 ? results[0].error_message() : "unknown error");
-        reply_error(resp, HttpStatus::internal_server_error, err);
+        reply_query_failure(resp, err);
         return;
     }
 
@@ -912,7 +924,7 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
         },
         [conn, req_path, ctx](std::string_view error) {
             HttpResponse r;
-            reply_error(r, HttpStatus::internal_server_error, error);
+            reply_query_failure(r, error);
             finish_cookies(r, req_path, ctx);
             if (ctx.finish) ctx.finish(r, error);
             conn->send_response(r);
@@ -956,18 +968,25 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
     // and this runs on every token refresh. The neighbours on both sides are
     // already quiet; this one looked like a plumbing step rather than a query.
     //
-    // Not exec_sql(): its error handler answers with the v1 body
-    // {"error":{"code":500,…}} on its own, and a failed statement or a lost
-    // connection reaches that handler, not the result one — so a derived
-    // module (GatewayAPI: problem+json on /api/v2/*) could not shape it. The
-    // error goes through reply_refused() like every other refusal of this
-    // branch; the base gives the same v1 500 as before.
+    // A derived module must shape refresh failures too. The default
+    // JSON response from exec_sql would bypass reply_refused().
     resp.set_deferred(true);
     auto conn = std::static_pointer_cast<HttpConnection>(req.connection_ctx);
     auto path = req.path;
 
+    const auto failed = [this, conn, path](std::string_view error) {
+        HttpResponse r;
+        if (PgPool::queue_rejected(error)) {
+            r.set_header("Retry-After", "1");
+            reply_refused(r, {Refusal::Kind::queue, HttpStatus::service_unavailable, {}, kUnavailable, {}, path});
+        } else {
+            reply_refused(r, {Refusal::Kind::internal, HttpStatus::internal_server_error, {}, error, {}, path});
+        }
+        conn->send_response(r);
+    };
+
     pool_.execute(std::move(refresh_sql),
-        [this, conn, req_copy = std::move(req_copy), method_str, payload_str, ctx, shaping]
+        [this, conn, req_copy = std::move(req_copy), method_str, payload_str, ctx, shaping, failed]
         (std::vector<PgResult> results) mutable {
 
             HttpResponse r;
@@ -978,8 +997,7 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
                     ? "no result"
                     : (results[0].error_message()
                         ? results[0].error_message() : "unknown error");
-                reply_refused(r, {Refusal::Kind::internal, HttpStatus::internal_server_error, {}, err, {}, req_copy.path});
-                conn->send_response(r);
+                failed(err);
                 return;
             }
 
@@ -1069,11 +1087,7 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
                 conn->send_response(r);
             }
         },
-        [this, conn, path](std::string_view error) {
-            HttpResponse r;
-            reply_refused(r, {Refusal::Kind::internal, HttpStatus::internal_server_error, {}, error, {}, path});
-            conn->send_response(r);
-        },
+        failed,
         /*quiet=*/true);
 }
 
