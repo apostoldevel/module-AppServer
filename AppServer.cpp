@@ -744,6 +744,16 @@ void AppServer::apply_refresh_cookies(HttpResponse& resp, const ExecContext& ctx
                         true, "Lax", true);
 }
 
+// A successful refresh spends the previous pair even when the next query
+// fails. Sign-out always clears credentials instead of installing a new pair.
+void AppServer::finish_cookies(HttpResponse& resp, std::string_view path, const ExecContext& ctx)
+{
+    if (path.find("/sign/out") != std::string_view::npos)
+        clear_secure(resp);
+    else
+        apply_refresh_cookies(resp, ctx);
+}
+
 // ─── reply_refused ──────────────────────────────────────────────────────────
 
 void AppServer::reply_refused(HttpResponse& resp, const Refusal& refusal)
@@ -805,7 +815,7 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
         HttpResponse r;
         reply_refused(r, {Refusal::Kind::malformed, HttpStatus::bad_request, {},
                           refused, {}, req.path});
-        apply_refresh_cookies(r, ctx);
+        finish_cookies(r, req.path, ctx);
         if (ctx.finish) ctx.finish(r, {});
         conn->send_response(r);
         return;
@@ -896,26 +906,15 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
                 r.set_header("Retry-After", "1");
             }
 
-            // Sign-out wins over the refresh, and this is the whole of the
-            // rule: a request that ends the session never leaves credentials
-            // behind, however it got itself authorised on the way in.
-            // A sign-out that refreshed its token on the way in is cleared too,
-            // rather than given a fresh pair by apply_refresh_cookies(): an
-            // access token lives an hour, so a sign-out later than that takes
-            // the refresh branch as a matter of course, and the button promises
-            // that no credentials are left on the machine.
-            const bool signing_out = req_path.find("/sign/out") != std::string::npos;
-            if (signing_out)
-                clear_secure(r);
-            else
-                apply_refresh_cookies(r, ctx);
+            finish_cookies(r, req_path, ctx);
             if (ctx.finish) ctx.finish(r, result_source(results));
             conn->send_response(r);
         },
-        [conn, finish = ctx.finish](std::string_view error) {
+        [conn, req_path, ctx](std::string_view error) {
             HttpResponse r;
             reply_error(r, HttpStatus::internal_server_error, error);
-            if (finish) finish(r, error);
+            finish_cookies(r, req_path, ctx);
+            if (ctx.finish) ctx.finish(r, error);
             conn->send_response(r);
         },
         /*quiet=*/true);

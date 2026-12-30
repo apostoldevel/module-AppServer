@@ -185,6 +185,7 @@ protected:
     /// session id for a user context. Static on purpose: a result callback
     /// calls it after the module may be gone, and it needs nothing from it.
     static void apply_refresh_cookies(HttpResponse& resp, const ExecContext& ctx);
+    static void finish_cookies(HttpResponse& resp, std::string_view path, const ExecContext& ctx);
 
     Logger&                   log_;
     const OAuthProviders&     providers_;
