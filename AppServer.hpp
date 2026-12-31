@@ -244,7 +244,7 @@ protected:
             internal,        // this side broke: a failed statement, an unparsable answer
             malformed,       // the client's input cannot be passed on as it is (400)
             queue,           // rejected before dispatch
-            forbidden,       // refused before any statement: a cookie mutation from
+            forbidden,       // refused before any statement: a cookie request from
                              // an origin that is not allowed (403)
         };
         Kind             kind;
@@ -308,8 +308,10 @@ private:
     static bool build_payload(const HttpRequest& req, std::string& payload,
                               std::string_view& refused);
 
-    /// False, with the 403 already in @p resp, for a mutation authorised by a
-    /// cookie whose Origin (or, without one, Referer) is not allowed.
+    /// False, with the 403 already in @p resp, for a request that acts on
+    /// cookies from an origin that is not allowed: a mutation by its Origin (or,
+    /// without one, Referer), a GET or HEAD marked Sec-Fetch-Site: cross-site
+    /// by its Origin alone.
     bool check_origin(const HttpRequest& req, HttpResponse& resp,
                       std::string_view method);
 

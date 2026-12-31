@@ -105,6 +105,8 @@ The module validates the token locally using the configured provider secrets/key
 
 Tokens are also accepted from the `__Secure-AT` cookie (set by the server after login); the accompanying refresh token is read from `__Secure-RT`.
 
+A request authorised by a cookie is refused with `403` when it comes from an origin the OAuth2 clients do not allow to act with credentials (`javascript_origins`, `allow_credentials`). `POST`, `PUT`, `PATCH` and `DELETE` are checked by `Origin`, or `Referer` without one; a request with neither passes. `GET` is checked only when the browser marks it `Sec-Fetch-Site: cross-site`, and then needs an allowed `Origin`; `Referer` is not consulted. A sign-out with cookies is checked even when none of them authorises it, since its answer erases them. Credentials sent in a header are not subject to this.
+
 **Example request:**
 
 ```http

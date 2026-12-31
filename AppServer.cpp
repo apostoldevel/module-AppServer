@@ -664,7 +664,10 @@ void AppServer::do_fetch(const HttpRequest& req, HttpResponse& resp,
     // refresh token.
     const bool by_cookie = (result == 1 || result == 2)
         && auth_type == AuthType::bearer && req.header("Authorization").empty();
-    if (by_cookie && !check_origin(req, resp, method))
+    // A sign-out erases the cookies whether or not one of them authorised it.
+    const bool erases_cookies = result == 0 && !req.cookies.empty()
+        && req.header("Authorization").empty() && is_sign_out(method, req.path);
+    if ((by_cookie || erases_cookies) && !check_origin(req, resp, method))
         return;
 
     switch (result) {
@@ -833,8 +836,14 @@ bool AppServer::check_origin(const HttpRequest& req, HttpResponse& resp,
     // neither Origin nor Referer is let through: a browser sends Origin with
     // a cross-site request of these methods, and native clients and scripts
     // send neither.
+    // GET and HEAD marked Sec-Fetch-Site: cross-site need an allowed Origin;
+    // Referer is not consulted for them. Without the mark they pass.
     // Credentials sent in a header are not checked here.
-    if (method == "GET" || method == "HEAD" || method == "OPTIONS")
+    if (method == "OPTIONS")
+        return true;
+
+    const bool safe = method == "GET" || method == "HEAD";
+    if (safe && req.header("Sec-Fetch-Site") != "cross-site")
         return true;
 
     std::string_view origin;
@@ -842,9 +851,9 @@ bool AppServer::check_origin(const HttpRequest& req, HttpResponse& resp,
     const auto referer_header = req.header("Referer");
     if (!origin_header.empty())
         origin = origin_header;
-    else if (!referer_header.empty())
+    else if (!safe && !referer_header.empty())
         origin = referer_origin(referer_header);
-    else
+    else if (!safe)
         return true;
 
     if (!origin.empty() && is_origin_credentialed(origin))
