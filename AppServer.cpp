@@ -350,7 +350,7 @@ bool SignOut::retry(std::function<void()> again, std::function<void()> give_up)
     const bool full  = !known && waiting->items_.size() >= k_limit;
 
     if (waiting->stopped_ || full || left <= k_interval) {
-        waiting->log_.warn("sign-out refused by the database queue, the session was not closed: {}",
+        waiting->log_.warn("sign-out was not started and is not repeated, the session was not closed: {}",
                            waiting->stopped_ ? "the process is stopping"
                            : full            ? "too many sign-outs are waiting"
                                              : "no time is left for another attempt");
@@ -378,7 +378,7 @@ bool SignOut::retry(std::function<void()> again, std::function<void()> give_up)
             }
         }, /*repeat=*/false);
     } catch (const std::exception& e) {
-        waiting->log_.warn("sign-out refused by the database queue and not repeated: {}", e.what());
+        waiting->log_.warn("sign-out was not started and could not be scheduled again: {}", e.what());
         return false;
     }
 
@@ -391,7 +391,7 @@ void SignOut::expire()
     if (answered_ || !give_up_)
         return;
     if (const auto waiting = waiting_.lock())
-        waiting->log_.warn("sign-out answered 503, closing the session is not confirmed: {}",
+        waiting->log_.warn("sign-out answered with a refusal, closing the session is not confirmed: {}",
                            waiting->stopped_ ? "the process is stopping"
                                              : "the time for repeating it has passed");
     // Moved out: the answer clears give_up_.
