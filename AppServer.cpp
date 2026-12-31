@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace apostol
 {
@@ -309,12 +310,130 @@ static void clear_secure(HttpResponse& resp)
     resp.set_cookie("SID", "", "/", -1);
 }
 
+// ─── SignOut ────────────────────────────────────────────────────────────────
+
+SignOut::Waiting::~Waiting()
+{
+    // Without stop() (a start that failed): nothing is answered, the timers go.
+    for (const auto& item : std::exchange(items_, {})) {
+        item->answered_ = true;
+        item->give_up_ = nullptr;
+        for (auto id : {item->retry_timer_, item->deadline_timer_})
+            if (id != EventLoop::kInvalidTimer)
+                loop_.cancel_timer(id);
+    }
+}
+
+void SignOut::Waiting::stop()
+{
+    stopped_ = true;
+    while (!items_.empty()) {
+        const auto item = *items_.begin();
+        item->expire();
+        item->release();   // whatever give_up did, the item leaves the set
+    }
+}
+
+bool SignOut::retry(std::function<void()> again, std::function<void()> give_up)
+{
+    if (answered_)
+        return true;
+
+    const auto waiting = waiting_.lock();
+    if (!waiting)
+        return false;
+
+    const auto self = shared_from_this();
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline_ - std::chrono::steady_clock::now());
+    const bool known = waiting->items_.contains(self);
+    const bool full  = !known && waiting->items_.size() >= k_limit;
+
+    if (waiting->stopped_ || full || left <= k_interval) {
+        waiting->log_.warn("sign-out refused by the database queue, the session was not closed: {}",
+                           waiting->stopped_ ? "the process is stopping"
+                           : full            ? "too many sign-outs are waiting"
+                                             : "no time is left for another attempt");
+        return false;
+    }
+
+    // A loop that refuses a timer leaves no way to wait: the caller answers.
+    try {
+        if (!known) {
+            deadline_timer_ = waiting->loop_.add_timer(left, [self] {
+                self->deadline_timer_ = EventLoop::kInvalidTimer;   // it removes itself
+                self->expire();
+            }, /*repeat=*/false);
+            waiting->items_.insert(self);
+        }
+        retry_timer_ = waiting->loop_.add_timer(k_interval, [self, again = std::move(again)] {
+            self->retry_timer_ = EventLoop::kInvalidTimer;
+            // An exception must not leave a timer's callback.
+            try {
+                again();
+            } catch (const std::exception& e) {
+                if (const auto w = self->waiting_.lock())
+                    w->log_.warn("sign-out: another attempt failed to start: {}", e.what());
+                self->expire();
+            }
+        }, /*repeat=*/false);
+    } catch (const std::exception& e) {
+        waiting->log_.warn("sign-out refused by the database queue and not repeated: {}", e.what());
+        return false;
+    }
+
+    give_up_ = std::move(give_up);
+    return true;
+}
+
+void SignOut::expire()
+{
+    if (answered_ || !give_up_)
+        return;
+    if (const auto waiting = waiting_.lock())
+        waiting->log_.warn("sign-out answered 503, closing the session is not confirmed: {}",
+                           waiting->stopped_ ? "the process is stopping"
+                                             : "the time for repeating it has passed");
+    // Moved out: the answer clears give_up_.
+    // Called from a timer or from the stop: nothing may be thrown out of here.
+    const auto give_up = std::exchange(give_up_, nullptr);
+    try {
+        give_up();
+    } catch (const std::exception& e) {
+        if (const auto waiting = waiting_.lock())
+            waiting->log_.warn("sign-out: the refusal was not sent: {}", e.what());
+    }
+}
+
+bool SignOut::answer()
+{
+    if (answered_)
+        return false;
+    answered_ = true;
+    release();
+    return true;
+}
+
+void SignOut::release()
+{
+    // give_up_ holds the request's context and, through it, this object.
+    give_up_ = nullptr;
+    const auto self = shared_from_this();
+    if (const auto waiting = waiting_.lock()) {
+        for (auto* id : {&retry_timer_, &deadline_timer_})
+            if (*id != EventLoop::kInvalidTimer)
+                waiting->loop_.cancel_timer(std::exchange(*id, EventLoop::kInvalidTimer));
+        waiting->items_.erase(self);
+    }
+}
+
 // ─── Construction ───────────────────────────────────────────────────────────
 
 AppServer::AppServer(Application& app)
     : log_(app.logger())
     , providers_(app.providers())
     , pool_(app.db_pool())
+    , sign_outs_(std::make_shared<SignOut::Waiting>(app.worker_loop(), log_))
     , enabled_(true)
 {
     if (auto* cfg = app.module_config("AppServer")) {
@@ -394,6 +513,8 @@ void AppServer::heartbeat(std::chrono::system_clock::time_point)
 
 void AppServer::on_stop()
 {
+    stop_sign_outs();
+
     if (guest_routes_.empty() || name() != "AppServer")
         return;
     db_platform::close_session(pool_, service_token_.token(), &log_, "[AppServer]");
@@ -555,6 +676,7 @@ void AppServer::do_fetch(const HttpRequest& req, HttpResponse& resp,
             ctx.auth       = std::move(auth);
             ctx.auth_type  = auth_type;
             ctx.is_service = is_service;
+            ctx.sign_out   = begin_sign_out(method, req.path);
 
             resp.set_deferred(true);
             auto conn = std::static_pointer_cast<HttpConnection>(req.connection_ctx);
@@ -758,12 +880,52 @@ void AppServer::apply_refresh_cookies(HttpResponse& resp, const ExecContext& ctx
 
 // A successful refresh spends the previous pair even when the next query
 // fails. Sign-out always clears credentials instead of installing a new pair.
-void AppServer::finish_cookies(HttpResponse& resp, std::string_view path, const ExecContext& ctx)
+void AppServer::finish_cookies(HttpResponse& resp, const ExecContext& ctx)
 {
-    if (path.find("/sign/out") != std::string_view::npos)
+    if (ctx.sign_out)
         clear_secure(resp);
     else
         apply_refresh_cookies(resp, ctx);
+}
+
+// ─── sign-out ───────────────────────────────────────────────────────────────
+
+bool AppServer::is_sign_out(std::string_view /*method*/, std::string_view path) const
+{
+    return path.find("/sign/out") != std::string_view::npos;
+}
+
+std::shared_ptr<SignOut> AppServer::begin_sign_out(std::string_view method, std::string_view path) const
+{
+    return is_sign_out(method, path) ? std::make_shared<SignOut>(sign_outs_) : nullptr;
+}
+
+void AppServer::send_answer(const std::shared_ptr<HttpConnection>& conn,
+                            const ExecContext& ctx, HttpResponse& resp)
+{
+    if (!ctx.sign_out || ctx.sign_out->answer())
+        conn->send_response(resp);
+}
+
+void AppServer::submit(PgPool& pool, const std::shared_ptr<SignOut>& sign_out, std::string sql,
+                       PgQuery::ResultHandler on_result, PgQuery::ExceptionHandler on_error)
+{
+    if (!sign_out) {
+        pool.execute(std::move(sql), std::move(on_result), std::move(on_error), /*quiet=*/true);
+        return;
+    }
+
+    auto refused = [&pool, sign_out, sql, on_result, on_error](std::string_view error) {
+        if (PgPool::queue_rejected(error) &&
+            sign_out->retry(
+                [&pool, sign_out, sql, on_result, on_error] {
+                    submit(pool, sign_out, sql, on_result, on_error);
+                },
+                [on_error, text = std::string(error)] { on_error(text); }))
+            return;
+        on_error(error);
+    };
+    pool.execute(std::move(sql), std::move(on_result), std::move(refused), /*quiet=*/true);
 }
 
 // ─── reply_refused ──────────────────────────────────────────────────────────
@@ -827,9 +989,9 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
         HttpResponse r;
         reply_refused(r, {Refusal::Kind::malformed, HttpStatus::bad_request, {},
                           refused, {}, req.path});
-        finish_cookies(r, req.path, ctx);
+        finish_cookies(r, ctx);
         if (ctx.finish) ctx.finish(r, {});
-        conn->send_response(r);
+        send_answer(conn, ctx, r);
         return;
     }
 
@@ -853,7 +1015,7 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
                         "The service account is not available.");
             r.set_header("Retry-After", "1");
             if (ctx.finish) ctx.finish(r, {});
-            conn->send_response(r);
+            send_answer(conn, ctx, r);
             return;
         }
         sql = fmt::format(
@@ -885,7 +1047,6 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
             method_q, path_q, payload_q, agent_q, host_q);
     }
 
-    auto req_path = req.path;
     const bool guest = ctx.auth_type == AuthType::none && is_guest_route(req.path);
     auto guest_session_lost = guest_session_lost_;
 
@@ -899,8 +1060,8 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
     // db.api_log for the same reason.
     // No `this` in the capture: nothing below needs the module, and a result
     // callback should not have to know how long the module lives.
-    pool_.execute(std::move(sql),
-        [conn, req_path, shaping, ctx, guest, guest_session_lost](std::vector<PgResult> results) {
+    submit(pool_, ctx.sign_out, std::move(sql),
+        [conn, shaping, ctx, guest, guest_session_lost](std::vector<PgResult> results) {
             HttpResponse r;
             r.set_header("Content-Type", "application/json");
             process_result(r, results, shaping, ctx.auth_type == AuthType::none);
@@ -918,18 +1079,17 @@ void AppServer::execute(const HttpRequest& req, std::shared_ptr<HttpConnection> 
                 r.set_header("Retry-After", "1");
             }
 
-            finish_cookies(r, req_path, ctx);
+            finish_cookies(r, ctx);
             if (ctx.finish) ctx.finish(r, result_source(results));
-            conn->send_response(r);
+            send_answer(conn, ctx, r);
         },
-        [conn, req_path, ctx](std::string_view error) {
+        [conn, ctx](std::string_view error) {
             HttpResponse r;
             reply_query_failure(r, error);
-            finish_cookies(r, req_path, ctx);
+            finish_cookies(r, ctx);
             if (ctx.finish) ctx.finish(r, error);
-            conn->send_response(r);
-        },
-        /*quiet=*/true);
+            send_answer(conn, ctx, r);
+        });
 }
 
 // ─── token_refresh_and_fetch ────────────────────────────────────────────────
@@ -961,6 +1121,7 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
     ctx.auth_type  = AuthType::bearer;
     ctx.is_service = is_service;
     ctx.refreshed  = true;
+    ctx.sign_out   = begin_sign_out(method, req.path);
 
     // quiet: the statement carries BOTH the access token and the refresh token.
     // The refresh token is the longest-lived credential in the system — new
@@ -974,7 +1135,16 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
     auto conn = std::static_pointer_cast<HttpConnection>(req.connection_ctx);
     auto path = req.path;
 
-    const auto failed = [this, conn, path](std::string_view error) {
+    // No new pair came of the refresh, so there is none to install; a sign-out
+    // erases the old one whatever stopped it.
+    const auto send_refusal = [](const std::shared_ptr<HttpConnection>& to, const ExecContext& c,
+                                 HttpResponse& r) {
+        if (c.sign_out)
+            finish_cookies(r, c);
+        send_answer(to, c, r);
+    };
+
+    const auto failed = [this, conn, path, ctx, send_refusal](std::string_view error) {
         HttpResponse r;
         if (PgPool::queue_rejected(error)) {
             r.set_header("Retry-After", "1");
@@ -982,11 +1152,11 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
         } else {
             reply_refused(r, {Refusal::Kind::internal, HttpStatus::internal_server_error, {}, error, {}, path});
         }
-        conn->send_response(r);
+        send_refusal(conn, ctx, r);
     };
 
-    pool_.execute(std::move(refresh_sql),
-        [this, conn, req_copy = std::move(req_copy), method_str, payload_str, ctx, shaping, failed]
+    submit(pool_, ctx.sign_out, std::move(refresh_sql),
+        [this, conn, req_copy = std::move(req_copy), method_str, payload_str, ctx, shaping, failed, send_refusal]
         (std::vector<PgResult> results) mutable {
 
             HttpResponse r;
@@ -1009,7 +1179,7 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
             if (res.rows() == 0 || res.columns() == 0) {
                 reply_refused(r, {Refusal::Kind::internal, HttpStatus::internal_server_error, {},
                               "Token refresh failed.", {}, req_copy.path});
-                conn->send_response(r);
+                send_refusal(conn, ctx, r);
                 return;
             }
 
@@ -1017,7 +1187,7 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
             if (!val) {
                 reply_refused(r, {Refusal::Kind::internal, HttpStatus::internal_server_error, {},
                               "Token refresh returned null.", {}, req_copy.path});
-                conn->send_response(r);
+                send_refusal(conn, ctx, r);
                 return;
             }
 
@@ -1053,7 +1223,7 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
                     reply_refused(r, {Refusal::Kind::database, status,
                                       status == HttpStatus::unauthorized ? "invalid_token" : "",
                                       error_message, refresh_body, req_copy.path});
-                    conn->send_response(r);
+                    send_refusal(conn, ctx, r);
                     return;
                 }
 
@@ -1065,7 +1235,7 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
                 if (new_token.empty()) {
                     reply_refused(r, {Refusal::Kind::internal, HttpStatus::internal_server_error, {},
                               "No access_token in refresh response.", {}, req_copy.path});
-                    conn->send_response(r);
+                    send_refusal(conn, ctx, r);
                     return;
                 }
 
@@ -1084,11 +1254,10 @@ void AppServer::token_refresh_and_fetch(const HttpRequest& req, HttpResponse& re
             } catch (const nlohmann::json::exception& e) {
                 const auto msg = fmt::format("Failed to parse refresh response: {}", e.what());
                 reply_refused(r, {Refusal::Kind::internal, HttpStatus::internal_server_error, {}, msg, {}, req_copy.path});
-                conn->send_response(r);
+                send_refusal(conn, ctx, r);
             }
         },
-        failed,
-        /*quiet=*/true);
+        failed);
 }
 
 } // namespace apostol

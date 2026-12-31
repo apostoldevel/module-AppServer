@@ -175,6 +175,15 @@ The full set of application endpoints is therefore defined entirely in the proje
 - Every guest shares **one** service session per worker. If the database closes it (a rate limiter that signs the calling session out, for example), the request answers `503` `Retry-After: 1` and the next heartbeat mints a new one. Limits meant per client have to key on the client's address, not on the session.
 - Put a path here only if it is meant to be open to guests: it is executed by `daemon.fetch`, and the route blacklist that `daemon.unauthorized_fetch` reads (`CONFIG\CurrentProject\API\Route`, value `Blacklist`) is not applied to it.
 
+### Sign-out
+
+A path containing `/sign/out` ends the caller's session. Every answer given once the request is authorised erases the credential cookies, whatever the outcome, so a browser has nothing left to repeat the request with; the module repeats it instead. When the pool's queue rejects the statement (`postgres.pool.queue_limit`, `postgres.pool.queue_timeout`) — the token refresh before it included — it is submitted again once a second, within 10 s of the request's arrival. A statement that was sent is never repeated.
+
+- The database accepts it in time — the usual answer.
+- It does not — `503` with `Retry-After: 1`, the cookies erased, a warning in the log. The session then lives until it expires; a client that keeps its own token may repeat the request. A statement still queued at that moment is left to run and may close the session after all.
+- With `queue_timeout` of 9 s or more the first rejection comes too late for another attempt and is answered at once.
+- At most 64 sign-outs per worker wait at a time; one more is answered `503` at once.
+
 ### Reusing the authorisation with another execution step
 
 The step that runs the request is the virtual `execute()`. A module that needs the same authorisation — Bearer, Session + Secret, cookies with automatic refresh — but executes elsewhere (a gateway forwarding to another process, for instance) derives from `AppServer`, overrides `check_location()` for its own paths, calls `do_fetch()` from its method handlers and overrides `execute()`:
@@ -185,7 +194,7 @@ void execute(const HttpRequest& req, std::shared_ptr<HttpConnection> conn,
              const std::string& payload, const ResultShaping& shaping) override;
 ```
 
-It is called from every branch once authorisation is settled; on the refresh branch from inside the `daemon.refresh_token` callback, with `req` a copy that outlives the handler and `ctx.auth.token` the new access token. The response is deferred by then: answer through `conn`, and put `apply_refresh_cookies(resp, ctx)` on whatever you send. `ctx.auth_type == AuthType::none` is the unauthorised path.
+It is called from every branch once authorisation is settled; on the refresh branch from inside the `daemon.refresh_token` callback, with `req` a copy that outlives the handler and `ctx.auth.token` the new access token. The response is deferred by then: answer through `conn`, and put `finish_cookies(resp, ctx)` on whatever you send and send it with `send_answer(conn, ctx, resp)`, which keeps a sign-out from being answered twice. `ctx.auth_type == AuthType::none` is the unauthorised path.
 
 A module answering in another shape (`problem+json`, say) also overrides `reply_refused(HttpResponse&, const Refusal&)`: every refusal this module produces itself — the six in `check_auth()` and the seven of the token refresh — six in its result callback, one in its error handler (a failed statement, a lost connection) — which a derived class could not intercept otherwise — goes through it. `Refusal::kind` says what happened (`invalid`, `expired`, `refresh_failed`, `database`, `internal`), `status` and `message` say it in HTTP and in words; `body` carries the database's own payload for `Kind::database`, `path` the request's path (RFC 9457 `instance`). The base implementation keeps the v1 bodies and the `WWW-Authenticate` challenge exactly.
 
